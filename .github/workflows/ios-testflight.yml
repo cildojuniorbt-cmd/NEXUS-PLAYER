@@ -48,6 +48,11 @@ jobs:
           # No app o site é servido da raiz, não de /NEXUS-PLAYER/.
           sed -i '' 's#/NEXUS-PLAYER/#/#g' www/index.html www/manifest.webmanifest
           if grep -q "/NEXUS-PLAYER/" www/index.html; then echo "::error::Ainda há caminhos /NEXUS-PLAYER/"; exit 1; fi
+          # No WebView do app o site não é "standalone" para o navegador, então o
+          # cabeçalho fixo com a área segura do iPhone (V38) não valia: o topo ficava
+          # por baixo da hora/bateria. Marcamos o app nativo como standalone.
+          sed -i '' "s#window.navigator.standalone===true;#window.navigator.standalone===true||location.protocol==='capacitor:';#" www/index.html
+          grep -q "location.protocol==='capacitor:'" www/index.html || { echo "::error::Marca standalone não aplicada"; exit 1; }
 
       - name: Gerar o projeto iOS (Capacitor)
         working-directory: mobile
