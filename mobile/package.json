@@ -1,0 +1,11 @@
+{
+  "name": "nexus-player-ios",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Empacotamento do Nexus Player para iPhone (Capacitor). O app web continua sendo o da raiz do repositório.",
+  "dependencies": {
+    "@capacitor/cli": "^8.0.0",
+    "@capacitor/core": "^8.0.0",
+    "@capacitor/ios": "^8.0.0"
+  }
+}

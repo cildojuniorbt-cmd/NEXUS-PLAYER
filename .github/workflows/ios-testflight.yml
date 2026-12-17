@@ -1,0 +1,121 @@
+name: iPhone – TestFlight
+
+# Empacota o site (Capacitor) como app de iPhone e envia ao App Store Connect.
+# Dispara por push nesta branch de teste e à mão em Actions › Run workflow.
+# Segredos: ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8, APPLE_TEAM_ID
+# O número da build é "minutos desde 01/01/2026", então sempre cresce.
+on:
+  workflow_dispatch:
+  push:
+    branches: [testflight-iphone]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-testflight
+  cancel-in-progress: true
+
+jobs:
+  ios:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+
+      - name: Xcode mais novo disponível
+        run: |
+          sudo xcode-select -s "$(ls -d /Applications/Xcode_*.app | sort -V | tail -1)"
+          xcodebuild -version
+
+      - name: Versão
+        run: |
+          VERSAO=$(grep '"version"' mobile/package.json | head -1 | sed 's/.*: *"\(.*\)".*/\1/')
+          BUILD=$(( ( $(date -u +%s) - $(date -u -j -f "%Y-%m-%d %H:%M:%S" "2026-01-01 00:00:00" +%s) ) / 60 ))
+          echo "VERSAO=$VERSAO" >> $GITHUB_ENV
+          echo "BUILD=$BUILD" >> $GITHUB_ENV
+          echo "Versão $VERSAO (build $BUILD)"
+
+      - name: Preparar o site para o app
+        working-directory: mobile
+        run: |
+          rm -rf www && mkdir -p www
+          cp ../index.html ../manifest.webmanifest www/
+          cp -R ../assets ../icons www/
+          # No app o site é servido da raiz, não de /NEXUS-PLAYER/.
+          sed -i '' 's#/NEXUS-PLAYER/#/#g' www/index.html www/manifest.webmanifest
+          if grep -q "/NEXUS-PLAYER/" www/index.html; then echo "::error::Ainda há caminhos /NEXUS-PLAYER/"; exit 1; fi
+
+      - name: Gerar o projeto iOS (Capacitor)
+        working-directory: mobile
+        run: |
+          npm install --no-audit --no-fund
+          npx cap add ios
+          npx cap sync ios
+          PLIST=ios/App/App/Info.plist
+          /usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName Nexus Player" "$PLIST" || /usr/libexec/PlistBuddy -c "Add :CFBundleDisplayName string Nexus Player" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes array" "$PLIST" || true
+          /usr/libexec/PlistBuddy -c "Add :UIBackgroundModes:0 string audio" "$PLIST"
+          /usr/libexec/PlistBuddy -c "Add :ITSAppUsesNonExemptEncryption bool false" "$PLIST" || /usr/libexec/PlistBuddy -c "Set :ITSAppUsesNonExemptEncryption false" "$PLIST"
+          ICON=$(find ios/App/App/Assets.xcassets/AppIcon.appiconset -name '*.png' | head -1)
+          echo "Ícone: $ICON"
+          cp icon-1024.png "$ICON"
+
+      - name: Assinar e enviar ao App Store Connect
+        working-directory: mobile/ios/App
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_KEY_P8: ${{ secrets.ASC_KEY_P8 }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        shell: bash
+        run: |
+          set -o pipefail
+          if [ -z "$ASC_KEY_ID" ] || [ -z "$ASC_ISSUER_ID" ] || [ -z "$ASC_KEY_P8" ] || [ -z "$APPLE_TEAM_ID" ]; then
+            echo "::error title=Sem os segredos da Apple::Cadastre ASC_KEY_ID, ASC_ISSUER_ID, ASC_KEY_P8 e APPLE_TEAM_ID neste repositório."
+            exit 1
+          fi
+          KEY="$RUNNER_TEMP/AuthKey_$ASC_KEY_ID.p8"
+          B64=$(printf '%s' "$ASC_KEY_P8" | tr -d '\r' | sed -e '/-----/d' | tr -d ' \n\t')
+          { echo '-----BEGIN PRIVATE KEY-----'; printf '%s' "$B64" | fold -w 64; echo; echo '-----END PRIVATE KEY-----'; } > "$KEY"
+          if ! openssl pkey -in "$KEY" -noout 2>/dev/null; then
+            echo "::error title=Chave .p8 inválida::O segredo ASC_KEY_P8 não é uma chave válida. Cole de novo o conteúdo inteiro do arquivo AuthKey_*.p8."
+            exit 1
+          fi
+          AUTH=(-allowProvisioningUpdates -authenticationKeyPath "$KEY" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+          if [ -d App.xcworkspace ]; then CONTAINER=(-workspace App.xcworkspace); else CONTAINER=(-project App.xcodeproj); fi
+          # Archive sem assinatura; a assinatura de distribuição é feita na exportação.
+          if ! xcodebuild "${CONTAINER[@]}" -scheme App -configuration Release \
+              -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/NexusPlayer.xcarchive" \
+              DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+              MARKETING_VERSION="$VERSAO" CURRENT_PROJECT_VERSION="$BUILD" \
+              archive > "$RUNNER_TEMP/archive.log" 2>&1; then
+            tail -40 "$RUNNER_TEMP/archive.log"
+            msg=$(grep -E "error:" "$RUNNER_TEMP/archive.log" | sort -u | head -30 | cut -c1-300 | sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g')
+            echo "::error title=Falha ao compilar (archive)::${msg}"
+            exit 1
+          fi
+          cat > "$RUNNER_TEMP/export.plist" <<PL
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>$APPLE_TEAM_ID</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>uploadSymbols</key><true/>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+          </dict></plist>
+          PL
+          if ! xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/NexusPlayer.xcarchive" \
+              -exportOptionsPlist "$RUNNER_TEMP/export.plist" -exportPath "$RUNNER_TEMP/export" \
+              "${AUTH[@]}" 2>&1 | tee "$RUNNER_TEMP/export.log"; then
+            msg=$(grep -iE "error" "$RUNNER_TEMP/export.log" | sort -u | head -30 | cut -c1-300 | sed ':a;N;$!ba;s/%/%25/g;s/\n/%0A/g')
+            echo "::error title=Falha ao assinar/enviar::${msg}"
+            exit 1
+          fi
+          echo "::notice title=Enviado::Nexus Player $VERSAO (build $BUILD) enviado ao App Store Connect. Aparece no TestFlight em alguns minutos."
